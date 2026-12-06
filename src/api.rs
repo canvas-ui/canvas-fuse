@@ -978,7 +978,7 @@ fn extract_documents(body: &Value) -> Vec<Value> {
 }
 
 /// The name a document should be shown under, in the server's order (see
-/// `displayFilename()` in transports/webdav/vfs-shared.js — the two must agree
+/// `displayFilename()` in runtimes/workspace/db/document-names.js — the two must agree
 /// or the same file is called different things on the two wires):
 ///
 ///   1. `metadata.filename` — the document's own name, set by a rename;

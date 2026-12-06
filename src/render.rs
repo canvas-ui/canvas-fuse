@@ -53,8 +53,8 @@ pub fn has_renderer(schema: &str) -> bool {
 
 /// A document as a file: what it is called, and what its bytes are.
 ///
-/// This mirrors `docName()` + `renderDoc()` in the server's
-/// `transports/webdav/vfs-shared.js`. The two must agree: the same document
+/// This mirrors `docName()` (`runtimes/workspace/db/document-names.js`) and
+/// `renderDoc()` (`transports/webdav/vfs-shared.js`) in the server. The two must agree: the same document
 /// opened over WebDAV and over this mount is one file, and a client that sees
 /// it under two names (or with two bodies) has no way to know it is looking at
 /// one thing. Any change here is a change there.
