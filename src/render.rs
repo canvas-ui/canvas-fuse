@@ -125,7 +125,7 @@ pub fn doc_name(doc: &Document) -> String {
 /// real name from the record instead.
 ///
 /// A `stored://` key is only sometimes a name: file-backed keys are the real
-/// workspace path (`stored://workspace:home/photos/OM_R2.png`), while cacache
+/// workspace path (`stored://workspace:home/photos/OM_R2.png`), while content-store
 /// and generated keys are content hashes. So a stored key has to look like a
 /// filename before it may speak for the document — otherwise a file renames
 /// itself to its own checksum.
