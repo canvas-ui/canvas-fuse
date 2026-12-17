@@ -3,7 +3,7 @@
 //! cargo test --test mirror_real_server -- --ignored
 use canvas_fuse::mirror::sync::{Mirror, MirrorConfig};
 use canvas_fuse::mirror::{DeviceIdentity, MirrorOptions};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -37,12 +37,8 @@ fn mirror(root: &Path, url: &str) -> Arc<Mirror> {
     .unwrap()
 }
 
-#[test]
-#[ignore = "requires Node and the sibling canvas-server dependencies"]
-fn real_server_daily_workflows_and_index_lifecycle() {
+fn start_server(root: &Path) -> (Server, String) {
     let _ = env_logger::try_init();
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path();
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../canvas-server/tests/fixtures/mirror-hub.mjs");
     let ready = root.join("ready.json");
@@ -68,7 +64,16 @@ fn real_server_daily_workflows_and_index_lifecycle() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let info: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
-    let url = info["url"].as_str().unwrap();
+    (server, info["url"].as_str().unwrap().to_string())
+}
+
+#[test]
+#[ignore = "requires Node and the sibling canvas-server dependencies"]
+fn real_server_daily_workflows_and_index_lifecycle() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (_server, base) = start_server(root);
+    let url = base.as_str();
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::AUTHORIZATION,
@@ -165,7 +170,7 @@ fn real_server_daily_workflows_and_index_lifecycle() {
     assert!(copies.iter().any(|b| b == b"local revision one"));
     assert!(copies.iter().any(|b| b == b"local revision two"));
 
-    // The last-location policy applies immediately through the real API.
+    // Missing Home bytes leave an orphan with its source address recorded.
     let record = put("delete.txt", b"last indexed copy");
     m.cycle(false);
     m.delete_local("delete.txt").unwrap();
@@ -176,27 +181,68 @@ fn real_server_daily_workflows_and_index_lifecycle() {
         .unwrap()
         .json()
         .unwrap();
-    assert!(document["document"].is_null(), "{document}");
-
-    client
-        .patch(format!(
-            "{url}/rest/v2/workspaces/mirror-test/sync/settings"
-        ))
-        .json(&json!({"orphanPolicy":"keep"}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let record = put("retained.txt", b"keep indexed metadata");
-    m.cycle(false);
-    m.delete_local("retained.txt").unwrap();
-    m.cycle(false);
-    let document: Value = client
-        .get(format!("{url}/test/document/{}", record["docId"]))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(document["document"]["locations"], json!([]));
+    let location = &document["document"]["locations"][0];
+    assert_eq!(location["url"], "stored://workspace:home/delete.txt");
+    assert_eq!(location["status"], "not-found");
     assert!(document["document"]["orphanedAt"].is_string());
+}
+
+#[test]
+#[ignore = "requires Node and the sibling canvas-server dependencies"]
+fn cas_file_crud_in_workspace_trees() {
+    use canvas_fuse::{
+        api::ApiClient,
+        names::NameStore,
+        state::{Tree, TREES_INO},
+        writes::WriteStore,
+    };
+    use parking_lot::RwLock;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_server, url) = start_server(tmp.path());
+    let ws = "mirror-test";
+    let api = Arc::new(ApiClient::new(&url, "isolated-test").unwrap());
+    let tree = Arc::new(RwLock::new(Tree::workspace_rooted(ws.into(), ws.into())));
+    tree.write().apply_trees(&api.list_trees(ws).unwrap());
+    let names = Arc::new(NameStore::open(&tmp.path().join("names.redb")).unwrap());
+    let writes = WriteStore::new(api.clone(), tree.clone(), names, None);
+    for kind in ["directory", "context"] {
+        let parent = tree.read().lookup(TREES_INO, kind).unwrap().ino;
+        let folder = writes.mkdir(parent, "photos").unwrap();
+        let mut bytes = vec![42; 600 * 1024];
+        bytes[0] = kind.as_bytes()[0];
+        let start = Instant::now();
+        let ino = writes.create(folder, "image.jpg").unwrap().ino;
+        writes.write(ino, 0, &bytes).unwrap();
+        writes.flush_final(ino).unwrap();
+        writes.release(ino);
+        eprintln!("{kind} 600 KiB create: {:?}", start.elapsed());
+        let (_, id, ty, path, doc) = tree.read().tree_file(ino).unwrap();
+        assert!(api.fetch_content(ws, doc).unwrap() == bytes);
+        let list = || api.list_tree_documents(ws, &id, &ty, &path).unwrap();
+        let docs = list();
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].locations[0].starts_with("stored://workspace:data/"));
+        writes
+            .rename(folder, "image.jpg", folder, "photo.jpg")
+            .unwrap();
+        assert_eq!(canvas_fuse::render::doc_name(&list()[0]), "photo.jpg");
+        tree.write().apply_tree_documents(kind, &path, &list());
+        writes.open_existing(ino, true).unwrap();
+        bytes[1] = 7;
+        writes.write(ino, 0, &bytes).unwrap();
+        writes.flush_final(ino).unwrap();
+        writes.release(ino);
+        assert!(api.fetch_content(ws, doc).unwrap() == bytes);
+        assert_eq!(canvas_fuse::render::doc_name(&list()[0]), "photo.jpg");
+        tree.write().apply_tree_documents(kind, &path, &list());
+        writes.open_existing(ino, false).unwrap();
+        bytes[17] = 9;
+        writes.write(ino, 17, &[9]).unwrap();
+        writes.flush_final(ino).unwrap();
+        writes.release(ino);
+        assert!(api.fetch_content(ws, doc).unwrap() == bytes);
+        writes.unlink(folder, "photo.jpg").unwrap();
+        assert!(list().is_empty());
+        writes.rmdir(parent, "photos").unwrap();
+    }
 }

@@ -32,6 +32,12 @@ itself does not link libfuse.
     └── document.md
 ```
 
+Use `Trees/directory/` for the workspace's default folder hierarchy. A file
+upload stores the bytes in the workspace CAS and files a document at the
+selected tree path. The workspace stages the bytes in `workspace:data` and
+replicates them to configured S3 CAS stores. Moving a document between folders
+changes its placement independently of the storage key.
+
 The `backends` tree is excluded by default: its connector and storage listings
 (such as IMAP mailboxes) can be large. It is neither mounted nor fetched during
 startup or refresh. `Home/` and `--mirror` still use the workspace home drive.
@@ -134,10 +140,12 @@ Rules live server-side, so this mount and WebDAV agree:
   directories. No trash, no detach.
 
 Live views buffer writes per open file and flush on close. Close-time errors
-reach the application. Flush serializes against refresh so a server-driven
-resync cannot drop or rename a file mid-save. Blob documents (PDFs, images, …)
-are readable and not writable. Mirrored Home files use the disk-backed write
-path described below.
+reach the application. Refreshes fetch listings in the background. A listing
+that overlaps a local mutation is discarded and reconciled on the next sweep.
+In workspace trees, opening a file for a full replacement with `O_TRUNC`
+skips the download. Partial edits load the original bytes first. Blob documents
+in standalone context mounts remain read-only after refresh. Mirrored Home
+files use the disk-backed write path described below.
 
 Editors that truncate-then-write (Obsidian, VS Code), atomic tmp+rename
 (`sed -i`, vim), append, `touch`, `mv`, and `rm` are the supported save

@@ -192,6 +192,8 @@ struct WsState {
 }
 
 pub struct Tree {
+    /// Advanced under the write lock before a document or path mutation.
+    pub(crate) write_revision: u64,
     nodes: HashMap<u64, Node>,
     children: HashMap<u64, BTreeMap<String, u64>>,
     next_ino: u64,
@@ -357,6 +359,7 @@ impl Tree {
 
     fn bare(context_root: Option<String>) -> Self {
         let mut t = Self {
+            write_revision: 0,
             nodes: HashMap::new(),
             children: HashMap::new(),
             next_ino: FIRST_DYNAMIC_INO,

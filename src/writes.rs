@@ -1,7 +1,7 @@
 use crate::api::ApiClient;
 use crate::mirror::sync::Mirror;
 use crate::names::NameStore;
-use crate::state::Tree;
+use crate::state::{NodeContent, Tree};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -115,11 +115,7 @@ pub struct WriteStore {
     /// engine thread after close, never on the filesystem request thread.
     mirror: Option<Arc<Mirror>>,
     inner: Mutex<Inner>,
-    /// Serializes tree-mutating write ops (flush/create-adopt, rename, unlink)
-    /// against the refresh worker's fetch+apply. The two run on different
-    /// threads; without this a refresh can diff the tree mid-mutation and
-    /// transiently drop or mis-home an entry. (Id preservation removed the
-    /// *rebind* race; this guards the multi-step local mutations that remain.)
+    /// Serializes document mutations with refresh snapshot and apply only.
     sync: Arc<Mutex<()>>,
     home_sync: Arc<Mutex<()>>,
 }
@@ -173,7 +169,7 @@ impl WriteStore {
         }
     }
 
-    /// Shared handle the refresh worker holds across its fetch+apply cycle.
+    /// Shared with the refresh worker to fence in-flight listings.
     pub fn sync_handle(&self) -> Arc<Mutex<()>> {
         self.sync.clone()
     }
@@ -186,7 +182,9 @@ impl WriteStore {
         if home && self.mirror.is_some() {
             self.home_sync.lock()
         } else {
-            self.sync.lock()
+            let guard = self.sync.lock();
+            self.tree.write().write_revision += 1;
+            guard
         }
     }
 
@@ -337,41 +335,35 @@ impl WriteStore {
             return Ok(());
         }
 
-        let content = {
+        let (target, source) = {
             let tree = self.tree.read();
             let node = tree.get(ino).ok_or(WriteError::NotFound)?;
-            if node.is_dir() {
-                return Err(WriteError::NotPermitted);
-            }
-            match &node.content {
-                crate::state::NodeContent::Inline(bytes) => bytes.as_ref().clone(),
-                _ => return Err(WriteError::NotPermitted), // blobs are read-only
-            }
+            let target = if tree.is_workspace() {
+                let (tree_name, tree_id, tree_type, path, doc_id) =
+                    tree.tree_file(ino).ok_or(WriteError::NotPermitted)?;
+                FlushTarget::WsExisting {
+                    tree_name,
+                    tree_id,
+                    tree_type,
+                    path,
+                    doc_id,
+                }
+            } else {
+                if !matches!(node.content, NodeContent::Inline(_)) {
+                    return Err(WriteError::NotPermitted);
+                }
+                let ctx = tree
+                    .locate_context_dir(node.parent)
+                    .ok_or(WriteError::NotPermitted)?;
+                let (_, doc_id) = tree.doc_for_ino(ino).ok_or(WriteError::NotPermitted)?;
+                FlushTarget::Existing { ctx, doc_id }
+            };
+            (target, node.content.clone())
         };
-        let target = if self.tree.read().is_workspace() {
-            let (tree_name, tree_id, tree_type, path, doc_id) = self
-                .tree
-                .read()
-                .tree_file(ino)
-                .ok_or(WriteError::NotPermitted)?;
-            FlushTarget::WsExisting {
-                tree_name,
-                tree_id,
-                tree_type,
-                path,
-                doc_id,
-            }
+        let content = if truncate {
+            Vec::new()
         } else {
-            let parent = self.tree.read().get(ino).map(|n| n.parent).unwrap_or(0);
-            let ctx = self
-                .writable_context(parent)
-                .ok_or(WriteError::NotPermitted)?;
-            let (_, doc_id) = self
-                .tree
-                .read()
-                .doc_for_ino(ino)
-                .ok_or(WriteError::NotPermitted)?; // .context.json etc. have no doc
-            FlushTarget::Existing { ctx, doc_id }
+            self.edit_bytes(source)?
         };
 
         let mut inner = self.inner.lock();
@@ -388,6 +380,22 @@ impl WriteStore {
             state.resize(0)?;
         }
         Ok(())
+    }
+
+    // Partial edits need the original bytes. Never hold a tree guard over HTTP.
+    fn edit_bytes(&self, source: NodeContent) -> WResult<Vec<u8>> {
+        match source {
+            NodeContent::Inline(bytes) => Ok(bytes.as_ref().clone()),
+            NodeContent::Remote {
+                workspace_id,
+                doc_id,
+                ..
+            } => self
+                .api
+                .fetch_content(&workspace_id, doc_id)
+                .map_err(|e| WriteError::Io(format!("{e:#}"))),
+            _ => Err(WriteError::NotPermitted),
+        }
     }
 
     /// Open of an overlay (pending) file — just bump the refcount.
@@ -507,7 +515,7 @@ impl WriteStore {
                 return Ok(());
             }
         }
-        self.open_existing(ino, false)?;
+        self.open_existing(ino, size == 0)?;
         {
             let mut inner = self.inner.lock();
             let state = inner.states.get_mut(&ino).ok_or(WriteError::NotFound)?;
@@ -574,6 +582,7 @@ impl WriteStore {
             (state.buffer.clone(), state.target.clone(), dirty)
         };
 
+        self.tree.write().write_revision += 1;
         let result = match &target {
             FlushTarget::HomeFile {
                 path,
@@ -786,11 +795,11 @@ impl WriteStore {
         // Home is a real drive: `rm` deletes the file. No trash, no detach —
         // the file manager's own warning is the safety net, and the workspace
         // trash is for documents, not for the drive.
-        let home_child = self
-            .tree
-            .read()
-            .lookup(dir_ino, name)
-            .and_then(|n| self.tree.read().home_file(n.ino).map(|(p, _)| (n.ino, p)));
+        let home_child = {
+            let tree = self.tree.read();
+            tree.lookup(dir_ino, name)
+                .and_then(|n| tree.home_file(n.ino).map(|(p, _)| (n.ino, p)))
+        };
         if let Some((ino, path)) = home_child {
             if let Some(m) = &self.mirror {
                 m.delete_local(home_key(&path))
@@ -865,7 +874,7 @@ impl WriteStore {
             // primitives we already support
             return Err(WriteError::CrossDir);
         }
-        let _sync = self.sync.lock();
+        let _sync = self.operation_lock(false);
         let ctx = self
             .writable_context(src_dir)
             .ok_or(WriteError::NotPermitted)?;
@@ -1056,11 +1065,11 @@ impl WriteStore {
             .map(|m| m.lock_directory_moves());
         let _sync = self.operation_lock(home);
 
-        let home_child = self
-            .tree
-            .read()
-            .lookup(parent_ino, name)
-            .and_then(|n| self.tree.read().home_path(n.ino).map(|(p, _)| (n.ino, p)));
+        let home_child = {
+            let tree = self.tree.read();
+            tree.lookup(parent_ino, name)
+                .and_then(|n| tree.home_path(n.ino).map(|(p, _)| (n.ino, p)))
+        };
         if let Some((ino, path)) = home_child {
             // POSIX rmdir is non-recursive; refuse a folder we know has
             // children rather than deleting a subtree behind the user's back.
@@ -1391,7 +1400,7 @@ impl WriteStore {
     }
 
     fn rename_ws(&self, src_dir: u64, src_name: &str, dst_dir: u64, dst_name: &str) -> WResult<()> {
-        let _sync = self.sync.lock();
+        let _sync = self.operation_lock(false);
         let ws = self.tree.read().ws_id().ok_or(WriteError::NotPermitted)?;
 
         // Pending create renamed before close (editor tmp -> target).
@@ -1407,12 +1416,12 @@ impl WriteStore {
                 .read()
                 .locate_tree_dir(dst_dir)
                 .ok_or(WriteError::NotPermitted)?;
-            let dst_doc = self
-                .tree
-                .read()
-                .lookup(dst_dir, dst_name)
-                .and_then(|n| self.tree.read().tree_file(n.ino))
-                .map(|(_, _, _, _, id)| id);
+            let dst_doc = {
+                let tree = self.tree.read();
+                tree.lookup(dst_dir, dst_name)
+                    .and_then(|n| tree.tree_file(n.ino))
+                    .map(|(_, _, _, _, id)| id)
+            };
             let mut inner = self.inner.lock();
             inner.overlay_names.remove(&(src_dir, src_name.to_string()));
             if let Some(entry) = inner.overlay.get_mut(&src_ino) {
@@ -1575,10 +1584,14 @@ impl WriteStore {
                     .read()
                     .tree_file(dst_ino)
                     .ok_or(WriteError::NotPermitted)?;
-                let content = match self.tree.read().get(src_ino).map(|n| n.content.clone()) {
-                    Some(crate::state::NodeContent::Inline(b)) => b.as_ref().clone(),
-                    _ => return Err(WriteError::NotPermitted),
-                };
+                let source = self
+                    .tree
+                    .read()
+                    .get(src_ino)
+                    .ok_or(WriteError::NotFound)?
+                    .content
+                    .clone();
+                let content = self.edit_bytes(source)?;
                 self.flush_ws_update(&tree_name, &tree_id, &tree_type, &path, dst_doc, &content)?;
                 self.ws_set_filename(&ws, &tree_id, &tree_type, &path, dst_doc, dst_name)?;
                 // Not a user-initiated delete: the source document was just
@@ -1661,15 +1674,7 @@ impl WriteStore {
                 .api
                 .upload_blob(&ws, buffer.to_vec())
                 .map_err(|e| WriteError::Io(format!("{e:#}")))?;
-            let name = existing
-                .get("locations")
-                .and_then(Value::as_array)
-                .and_then(|l| l.first())
-                .and_then(|loc| loc.get("metadata"))
-                .and_then(|m| m.get("filename"))
-                .and_then(Value::as_str)
-                .unwrap_or("file")
-                .to_string();
+            let name = crate::api::resolve_display_name(&existing).unwrap_or_else(|| "file".into());
             let mut doc = build_file_document(&name, &blob);
             doc["id"] = json!(doc_id);
             self.api

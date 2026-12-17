@@ -1,9 +1,11 @@
 use canvas_fuse::{
     api::ApiClient, names::NameStore, state::Tree, worker::Worker, WorkspaceSelection,
 };
+use canvas_fuse::{state::ROOT_INO, writes::WriteStore};
 use parking_lot::{Mutex, RwLock};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 use tiny_http::{Response, Server};
 
 struct TreeHub {
@@ -13,7 +15,7 @@ struct TreeHub {
 }
 
 impl TreeHub {
-    fn new() -> Self {
+    fn new(mut stall: Option<mpsc::Sender<tiny_http::Request>>) -> Self {
         let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let http = server.clone();
@@ -21,7 +23,17 @@ impl TreeHub {
         let thread = std::thread::spawn(move || {
             while let Ok(req) = http.recv() {
                 seen.lock().push(req.url().to_string());
-                let payload = if req.url().ends_with("/trees") {
+                if req.url().contains("/documents?") {
+                    if let Some(tx) = stall.take() {
+                        tx.send(req).unwrap();
+                        continue;
+                    }
+                }
+                let payload = if req.url().ends_with("/blobs") {
+                    json!({"url":"stored://workspace:data/test", "size":614400})
+                } else if req.url().ends_with("/documents") {
+                    json!([42])
+                } else if req.url().ends_with("/trees") {
                     json!([
                         { "id": "t-context", "name": "context", "type": "context" },
                         { "id": "t-directory", "name": "directory", "type": "directory" },
@@ -55,7 +67,7 @@ impl Drop for TreeHub {
 
 #[test]
 fn bootstrap_and_refresh_only_fetch_selected_tree_paths_and_documents() {
-    let hub = TreeHub::new();
+    let hub = TreeHub::new(None);
     let api =
         Arc::new(ApiClient::new(&format!("http://{}", hub.server.server_addr()), "test").unwrap());
     let dir = tempfile::tempdir().unwrap();
@@ -161,5 +173,64 @@ fn bootstrap_and_refresh_only_fetch_selected_tree_paths_and_documents() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn upload_finishes_before_stalled_listing_and_survives_its_empty_response() {
+    for kind in ["directory", "context"] {
+        let (tx, stalled) = mpsc::channel();
+        let hub = TreeHub::new(Some(tx));
+        let api = Arc::new(
+            ApiClient::new(&format!("http://{}", hub.server.server_addr()), "test").unwrap(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let names = Arc::new(NameStore::open(&dir.path().join("names.redb")).unwrap());
+        let tree = Arc::new(RwLock::new(Tree::workspace_selected(
+            "ws1".into(),
+            "ws1".into(),
+            WorkspaceSelection {
+                trees: vec![kind.into()],
+                ..Default::default()
+            },
+        )));
+        let writes = WriteStore::new(api.clone(), tree.clone(), names.clone(), None);
+        let worker = Worker {
+            api,
+            tree: tree.clone(),
+            names,
+            notifier: None,
+            ensure_subscribed: None,
+            context_filter: None,
+            context_workspace_id: None,
+            refresh_lock: Some(writes.sync_handle()),
+            nudger: None,
+            mirror_invalidations: None,
+            mirror: None,
+        };
+        let refresh = std::thread::spawn(move || worker.refresh_all());
+        let listing = stalled.recv_timeout(Duration::from_secs(3)).unwrap();
+        let parent = if listing.url().contains("inbox") {
+            tree.read().lookup(ROOT_INO, "inbox").unwrap().ino
+        } else {
+            ROOT_INO
+        };
+        let (tx, done) = mpsc::channel();
+        let upload = std::thread::spawn(move || {
+            let ino = writes.create(parent, "image.jpg").unwrap().ino;
+            writes.write(ino, 0, &vec![42; 600 * 1024]).unwrap();
+            writes.flush(ino).unwrap();
+            writes.flush_final(ino).unwrap();
+            writes.release(ino);
+            tx.send(ino).unwrap();
+        });
+        let result = done.recv_timeout(Duration::from_secs(3));
+        listing
+            .respond(Response::from_string(r#"{"payload":[]}"#))
+            .unwrap();
+        upload.join().unwrap();
+        refresh.join().unwrap();
+        let ino = result.expect("upload blocked behind workspace listing");
+        assert_eq!(tree.read().lookup(parent, "image.jpg").unwrap().ino, ino);
     }
 }

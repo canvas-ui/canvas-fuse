@@ -989,7 +989,7 @@ fn extract_documents(body: &Value) -> Vec<Value> {
 ///
 /// A `stored://` key is a content HASH and is never a name; the renderer falls
 /// back to deriving one.
-fn resolve_display_name(doc: &Value) -> Option<String> {
+pub(crate) fn resolve_display_name(doc: &Value) -> Option<String> {
     let trimmed = |v: Option<&Value>| {
         v.and_then(Value::as_str)
             .map(str::trim)

@@ -41,8 +41,7 @@ pub struct Worker {
     /// contexts belonging to another are not materialized even though the
     /// contexts API is user-wide.
     pub context_workspace_id: Option<String>,
-    /// Held across fetch+apply so refreshes serialize with write-path tree
-    /// mutations (WriteStore::sync_handle).
+    /// Fences local mutations while taking a revision or publishing a listing.
     pub refresh_lock: Option<Arc<parking_lot::Mutex<()>>>,
     /// Emits inotify events for directory watchers after a remote-driven view
     /// change (see nudge.rs). None on the pre-mount bootstrap worker and under
@@ -133,21 +132,38 @@ impl Worker {
         }
     }
 
-    /// Workspace mount refresh: reconcile trees, each tree's path hierarchy,
-    /// then the documents at every path. Held under the write-sync lock so a
-    /// concurrent write doesn't get diffed away mid-mutation.
+    // A write can span multiple HTTP calls. Sample the revision between
+    // writes, fetch unlocked, then discard a response that raced a mutation.
+    // The next event or periodic sweep reconciles any skipped listing.
+    fn revision(&self) -> u64 {
+        let _guard = self.refresh_lock.as_ref().map(|l| l.lock());
+        self.tree.read().write_revision
+    }
+
+    fn publish(&self, revision: u64, apply: impl FnOnce(&mut Tree) -> Invalidation) {
+        let inv = {
+            let _guard = self.refresh_lock.as_ref().map(|l| l.lock());
+            let mut tree = self.tree.write();
+            if tree.write_revision != revision {
+                log::debug!("skipping listing concurrent with a local write");
+                return;
+            }
+            apply(&mut tree)
+        };
+        self.notify(inv);
+    }
+
     fn refresh_workspace(&self) {
         let ws = match self.tree.read().ws_id() {
             Some(id) => id,
             None => return,
         };
-        let _guard = self.refresh_lock.as_ref().map(|l| l.lock());
-
         let selection = self.tree.read().selection().clone();
         // Home is loaded on demand (or by the mirror); no document API calls.
         if selection.home && selection.trees.is_empty() {
             return;
         }
+        let revision = self.revision();
         let trees = match self.api.list_trees(&ws) {
             Ok(t) => t,
             Err(e) => {
@@ -159,15 +175,14 @@ impl Worker {
             .into_iter()
             .filter(|t| selection.includes_tree(&t.name))
             .collect();
-        let inv = self.tree.write().apply_trees(&trees);
-        self.notify(inv);
+        self.publish(revision, |tree| tree.apply_trees(&trees));
 
         // Reconcile each tree's directory hierarchy from its path list.
         for t in &trees {
+            let revision = self.revision();
             match self.api.list_tree_paths(&ws, &t.id) {
                 Ok(paths) => {
-                    let inv = self.tree.write().apply_tree_paths(&t.name, &paths);
-                    self.notify(inv);
+                    self.publish(revision, |tree| tree.apply_tree_paths(&t.name, &paths));
                 }
                 Err(e) => log::warn!("workspace {ws} tree {}: paths fetch failed: {e:#}", t.name),
             }
@@ -175,10 +190,10 @@ impl Worker {
 
         // The trash is a root of its own, not a tree path.
         if !selection.is_explicit() {
+            let revision = self.revision();
             match self.api.list_trash(&ws) {
                 Ok(docs) => {
-                    let inv = self.tree.write().apply_trash_documents(&docs);
-                    self.notify(inv);
+                    self.publish(revision, |tree| tree.apply_trash_documents(&docs));
                 }
                 Err(e) => log::warn!("workspace {ws}: trash fetch failed: {e:#}"),
             }
@@ -189,6 +204,7 @@ impl Worker {
         // (parking_lot is not reentrant).
         let paths = self.tree.read().ws_paths();
         for (tree_name, path) in paths {
+            let revision = self.revision();
             let meta = self.tree.read().ws_tree_meta(&tree_name);
             let Some((tree_id, tree_type)) = meta else {
                 continue;
@@ -198,11 +214,9 @@ impl Worker {
                 .list_tree_documents(&ws, &tree_id, &tree_type, &path)
             {
                 Ok(docs) => {
-                    let inv = self
-                        .tree
-                        .write()
-                        .apply_tree_documents(&tree_name, &path, &docs);
-                    self.notify(inv);
+                    self.publish(revision, |tree| {
+                        tree.apply_tree_documents(&tree_name, &path, &docs)
+                    });
                 }
                 Err(e) => {
                     log::warn!(
@@ -242,9 +256,7 @@ impl Worker {
         }
         let inv = self.tree.write().update_context_meta(&ctx);
         self.notify(inv);
-        // Fetch inside the lock: a list fetched before a concurrent write but
-        // applied after it would diff against a stale view.
-        let _guard = self.refresh_lock.as_ref().map(|l| l.lock());
+        let revision = self.revision();
         let docs = match self.api.list_documents(ctx_id) {
             Ok(d) => d,
             Err(e) => {
@@ -253,12 +265,9 @@ impl Worker {
             }
         };
         log::info!("context {ctx_id}: {} documents in view", docs.len());
-        let inv = {
-            let mut tree = self.tree.write();
+        self.publish(revision, |tree| {
             tree.apply_documents(ctx_id, &docs, &self.names)
-        };
-        drop(_guard);
-        self.notify(inv);
+        });
         // Docs fetched OK ⇒ the workspace is up ⇒ a subscribe will be accepted.
         // Idempotent (confirmed set), so this is a no-op once subscribed.
         if let Some(cb) = &self.ensure_subscribed {
@@ -320,8 +329,7 @@ impl Worker {
         // Reverse invalidation generates no fsnotify events, so directory
         // watchers (Obsidian, file managers) still see nothing — queue an
         // inotify nudge for every affected directory. Queueing never blocks;
-        // the syscalls happen on the nudge thread (this thread may hold
-        // refresh_lock here, which the session loop can be waiting on).
+        // the syscalls happen on the nudge thread.
         if let Some(nudger) = &self.nudger {
             let mut dirs: HashSet<u64> = inv.dirty_dirs.iter().copied().collect();
             dirs.extend(inv.removed.iter().map(|(parent, _, _)| *parent));
