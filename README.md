@@ -672,11 +672,13 @@ listings while preserving the full message content. Older servers can still
 return uncompressed responses. Body-transfer failures are reported separately
 from malformed JSON; requests retain their 30-second timeout.
 
-- **Blobs are real files.** Name from the location URL basename, size from
-  `metadata.size` (or the blob, lazily, on first `stat`). Bytes come from
-  `GET /workspaces/:id/documents/:docId/content` on first read. The FUSE loop
-  never blocks on the network; concurrent readahead of the same blob is one
-  download; cache is LRU by checksum (`--blob-cache-mb`).
+- **Blob reads** use aligned 2 MiB HTTP byte ranges on
+  `GET /workspaces/:id/documents/:docId/content`. Concurrent reads share one
+  fetch per window. The in-memory LRU (`--blob-cache-mb`) keys windows by
+  checksum and offset. A missing size triggers a one-byte probe on first
+  stat. A server that sends a full stream can require reading through to the
+  requested offset, or counting the entire stream to determine its size.
+  Partial edits still load the original file into the write buffer.
 - **Hot path is local.** `lookup`/`readdir`/`getattr`/`read` hit an in-memory
   tree behind a `parking_lot::RwLock`. The network is the refresh worker.
   Kernel TTLs are short (1s); correctness is explicit invalidation.

@@ -80,7 +80,128 @@ pub struct ApiClient {
     token: String,
 }
 
+fn content_range(resp: &reqwest::blocking::Response) -> Result<(u64, u64, u64)> {
+    let value = resp
+        .headers()
+        .get("content-range")
+        .context("missing Content-Range")?
+        .to_str()?;
+    let (span, total) = value
+        .strip_prefix("bytes ")
+        .and_then(|v| v.split_once('/'))
+        .context("invalid Content-Range")?;
+    let (from, to) = span.split_once('-').context("invalid byte range")?;
+    let (from, to, total) = (from.parse()?, to.parse()?, total.parse()?);
+    anyhow::ensure!(from <= to && to < total, "invalid response bounds");
+    Ok((from, to, total))
+}
+
+fn read_window(mut resp: reqwest::blocking::Response, start: u64, len: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    match resp.status().as_u16() {
+        206 => {
+            let (from, to, total) = content_range(&resp)?;
+            let expected = len.min(total.saturating_sub(start));
+            anyhow::ensure!(
+                from == start && to - from + 1 == expected,
+                "unexpected response range"
+            );
+            resp.take(expected.saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() as u64 == expected, "incorrect response length");
+        }
+        200 => {
+            // A non-seekable backend may return the full stream. Never buffer it.
+            std::io::copy(&mut resp.by_ref().take(start), &mut std::io::sink())?;
+            resp.take(len).read_to_end(&mut bytes)?;
+        }
+        416 => {
+            let total: u64 = resp
+                .headers()
+                .get("content-range")
+                .context("missing EOF range")?
+                .to_str()?
+                .strip_prefix("bytes */")
+                .context("invalid EOF range")?
+                .parse()?;
+            anyhow::ensure!(start >= total, "unexpected range rejection");
+        }
+        status => anyhow::bail!("range read: HTTP {status}"),
+    }
+    Ok(bytes)
+}
+
 impl ApiClient {
+    fn content_window(
+        &self,
+        workspace_id: &str,
+        doc_id: u64,
+        start: u64,
+        end: u64,
+        identity: &str,
+    ) -> Result<reqwest::blocking::Response> {
+        use reqwest::header::{ACCEPT_ENCODING, ETAG, RANGE};
+        let url = format!(
+            "{}/rest/v2/workspaces/{}/documents/{doc_id}/content",
+            self.base,
+            encode_segment(workspace_id)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(RANGE, format!("bytes={start}-{end}"))
+            .send()
+            .with_context(|| format!("GET {url}"))?;
+        if identity.starts_with("sha256/") {
+            if let Some(tag) = resp.headers().get(ETAG) {
+                anyhow::ensure!(
+                    tag.to_str()? == format!("\"{identity}\""),
+                    "document changed during read"
+                );
+            }
+        }
+        Ok(resp)
+    }
+
+    pub(crate) fn content_size(&self, ws: &str, doc: u64, key: &str) -> Result<u64> {
+        let mut resp = self.content_window(ws, doc, 0, 0, key)?;
+        match resp.status().as_u16() {
+            206 => Ok(content_range(&resp)?.2),
+            416 if resp
+                .headers()
+                .get("content-range")
+                .is_some_and(|v| v == "bytes */0") =>
+            {
+                Ok(0)
+            }
+            200 => match resp.content_length() {
+                Some(size) => Ok(size),
+                None => Ok(std::io::copy(&mut resp, &mut std::io::sink())?),
+            },
+            status => anyhow::bail!("content size: HTTP {status}"),
+        }
+    }
+
+    /// Return up to len bytes, checking the content ETag against the listed checksum.
+    pub fn fetch_window(
+        &self,
+        ws: &str,
+        doc: u64,
+        key: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = start.checked_add(len - 1).context("range overflow")?;
+        let resp = self.content_window(ws, doc, start, end, key)?;
+        read_window(resp, start, len)
+    }
+
     pub fn new(server: &str, token: &str) -> Result<Self> {
         Self::with_tls(server, token, None)
     }
@@ -555,20 +676,11 @@ impl ApiClient {
             .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
             .send()
             .with_context(|| format!("GET {url}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            anyhow::bail!("GET {url}: HTTP {status}");
-        }
-        let body = resp.bytes()?.to_vec();
-        // A server that ignored the Range answered with the whole file; trim so
-        // the caller always gets the window it asked for.
-        if status == reqwest::StatusCode::PARTIAL_CONTENT {
-            Ok(body)
-        } else {
-            let from = (start as usize).min(body.len());
-            let to = ((end as usize).saturating_add(1)).min(body.len());
-            Ok(body[from..to].to_vec())
-        }
+        let len = end
+            .checked_sub(start)
+            .and_then(|n| n.checked_add(1))
+            .context("invalid home range")?;
+        read_window(resp, start, len)
     }
 
     pub fn write_home(&self, ws: &str, path: &str, bytes: Vec<u8>) -> Result<()> {

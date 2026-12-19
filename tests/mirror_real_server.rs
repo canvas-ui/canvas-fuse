@@ -221,6 +221,16 @@ fn cas_file_crud_in_workspace_trees() {
         let list = || api.list_tree_documents(ws, &id, &ty, &path).unwrap();
         let docs = list();
         assert_eq!(docs.len(), 1);
+        let checksum = docs[0].checksum.as_deref().unwrap();
+        assert_eq!(
+            api.fetch_window(ws, doc, checksum, 33, 100).unwrap(),
+            &bytes[33..133]
+        );
+        assert_eq!(
+            api.fetch_window(ws, doc, checksum, bytes.len() as u64 - 2, 100)
+                .unwrap(),
+            &bytes[bytes.len() - 2..]
+        );
         assert!(docs[0].locations[0].starts_with("stored://workspace:data/"));
         writes
             .rename(folder, "image.jpg", folder, "photo.jpg")
